@@ -1,6 +1,6 @@
 # Paralix
 
-Paralix 负责单节点并行。一次 `Processor` 调用接收容器或生成器，输入结束后排空在途项，默认按原始索引返回。每个 Worker 一次执行一项，交回后即可再次领取。完整语义见 [Processor](doc/theory/processor.md) 和 [DataPool](doc/theory/data_pool.md)。
+Paralix 负责单节点并行。一次 `Processor` 调用接收容器或生成器，输入结束后排空在途项，默认按原始索引返回。每个 Worker 一次执行一项，交回后即可再次领取。
 
 ## 接口
 
@@ -12,7 +12,7 @@ Paralix 负责单节点并行。一次 `Processor` 调用接收容器或生成�
 | 自然耗时 | `processor.on_timing = callback` | `Processor(fn, backend, on_timing=callback)` |
 | 执行资源 | `backend::Serial`、`Native`、`OpenMP`、`Custom`，嵌入 Python 时也可选 `ThreadPool`、`ProcessPool` | `Serial`、`Native`、`OpenMP`、`ThreadPool`、`ProcessPool`、`Custom` |
 
-多入口时将准备好的 Runtime 传给 Processor，输入项必须来自该表。Python 可调用对象可以包含已绑定的 C++ 函数。在进程后端，每个子进程必须能取得整张表。C++ 和 Python 默认使用 `fork`，要求主线程从单线程宿主派生。Jupyter 内核的本地池跳过线程计数，仍须确保派生安全。`spawn` 和 `forkserver` 需要可在目标进程恢复的入口。详见[进程启动条件](doc/theory/backend/python.md#进程如何取得入口)。
+多入口时将准备好的 Runtime 传给 Processor，输入项必须来自该表。Python 可调用对象可以包含已绑定的 C++ 函数。在进程后端，每个子进程必须能取得整张表。C++ 和 Python 默认使用 `fork`，要求主线程从单线程宿主派生。Jupyter 内核的本地池跳过线程计数，仍须确保派生安全。`spawn` 和 `forkserver` 需要可在目标进程恢复的入口。
 
 C++ 多签名模块用 `module.add<N>(name, fn)` 指定第 `N` 个签名。`N` 从零开始，和登记后取得的入口编号 `f` 含义不同。`runtime.call(f, Module::Arguments(std::in_place_index<N>, ...))` 选择入口并携带该签名的参数元组。成功值是 `Module::Value` 的第 `N` 个分支，`void` 对应 `std::monostate`。准备后的表固定，后续登记只影响新的表。
 
@@ -20,11 +20,11 @@ C++ 多签名模块用 `module.add<N>(name, fn)` 指定第 `N` 个签名。`N` �
 
 C++ 使用 `FunctionResult<R>` 的成功或失败分支。独立 Python 接口用 `(True, value)` 和 `(False, TaskFailure)`，成功返回的 `TaskFailure` 仍是业务值。Paralance 和 Submitpp 保留各自的公共结果表示。
 
-**开启 `fail_fast` 后，任何阶段的任何失败都立即终止整次执行，包括实参和返回值转换失败。** 默认关闭时，普通单项失败留在原位置，其余项继续执行。逐项超时始终终止整次执行。停止后，清理结束再向调用方传播异常。无法强制中断的用户函数或生成器可能推迟返回。详见 [Processor 停止规则](doc/theory/processor.md#失败超时与停止)。
+**开启 `fail_fast` 后，任何阶段的任何失败都立即终止整次执行，包括实参和返回值转换失败。** 默认关闭时，普通单项失败留在原位置，其余项继续执行。逐项超时始终终止整次执行。停止后，清理结束再向调用方传播异常。无法强制中断的用户函数或生成器可能推迟返回。
 
-`on_timing(i, ns)` 在交回结果时报告输入位置和 Worker 记录的纳秒数，包括 Worker 接手后的普通失败和触发停止的单项失败。交接前的转换或编码失败不触发计时回调。回调可能并发，不能依赖返回顺序。未启用时不读取耗时计时器。逐项超时独立使用开始许可和完成证据，详见[自然耗时](doc/theory/invocation.md#自然耗时)。
+`on_timing(i, ns)` 在交回结果时报告输入位置和 Worker 记录的纳秒数，包括 Worker 接手后的普通失败和触发停止的单项失败。交接前的转换或编码失败不触发计时回调。回调可能并发，不能依赖返回顺序。未启用时不读取耗时计时器。逐项超时独立使用开始许可和完成证据。
 
-`Custom` 的 C++ 接口用 `run(consume, fail)` 组织成员。Python 接口用 `Custom(parallelism, executor_factory, process_start_method=...)` 提供线程或进程资源。进程执行器须能同时启动声明数量的成员，并在各轮之间保留这些进程及其连接，约定见 [Custom](doc/theory/backend/custom.md)。
+`Custom` 的 C++ 接口用 `run(consume, fail)` 组织成员。Python 接口用 `Custom(parallelism, executor_factory, process_start_method=...)` 提供线程或进程资源。进程执行器须能同时启动声明数量的成员，并在各轮之间保留这些进程及其连接。
 
 ## 构建与接入
 
@@ -82,7 +82,7 @@ cmake --install build/native
 
 ## 宿主迁移
 
-- 按[宿主接入约定](doc/theory/processor.md#外部库怎样接入)调用 `paralix::serve(backend, run, runtime, take, receive, ready)`。`take()` 交出 `(i, f, row)`，固定 C++ 函数用 `f = 0`，`receive(i, result, ns)` 按原位置接管结果和可选耗时。
+- 宿主调用 `paralix::serve(backend, run, runtime, take, receive, ready)`。`take()` 交出 `(i, f, row)`，固定 C++ 函数用 `f = 0`，`receive(i, result, ns)` 按原位置接管结果和可选耗时。
 - Paralance 保留 Planner 的成本选择、输入适配、记录和进度。所有成员从 Planner 领取，执行状态沿用宿主的 Execution。
 - Submitpp 保留映像、通信、跨节点额度和失败回执。普通入口通过 `paralix::serve` 或 Python 执行器持续领取。多阶段节点入口在团队外调用各阶段，和普通 Worker 互斥使用团队。
 - 先构建 Paralix，再重建 Submitpp、Paralance 及外部成员模块。此迁移要求 Submitpp 模块 ABI 11、Python Runtime API 13 和 `submitpp-pool-v17-runtime-v11`，旧池需重新建立。
