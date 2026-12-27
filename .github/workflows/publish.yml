@@ -1,0 +1,231 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-paralix
+  cancel-in-progress: false
+
+jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+      project: ${{ steps.release.outputs.project }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "setuptools-scm>=9.2"
+      - id: release
+        name: Resolve the tagged version and check PyPI
+        shell: python
+        run: |
+          import os, re, runpy, tomllib
+          from datetime import date
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          with open("pyproject.toml", "rb") as source:
+              config = tomllib.load(source)
+          project = config["project"]
+          name = re.sub(r"[-_.]+", "-", project["name"]).lower()
+          provider = runpy.run_path("tools/paralix_version.py")["dynamic_metadata"]
+          version = provider(config["tool"]["dynamic-metadata"][0], project)["version"]
+          if name != "paralix" or not re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}(?:\.[1-9]\d*)?", version):
+              raise SystemExit(f"Unexpected project or version: {name} {version}")
+          date(*map(int, version.split(".")[:3]))
+          if os.environ["GITHUB_REF"] != f"refs/tags/v{version}":
+              raise SystemExit(f"Run this workflow on tag v{version}")
+          try:
+              with urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=20) as response:
+                  if response.status != 200:
+                      raise SystemExit(f"Unexpected HTTP status {response.status}")
+                  publish = "false"
+                  print(f"{name} {version} already exists on PyPI")
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              publish = "true"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"project={name}\nversion={version}\npublish={publish}", file=output)
+
+  build-distributions:
+    needs: check-release
+    if: needs.check-release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env:
+      PROJECT: ${{ needs.check-release.outputs.project }}
+      VERSION: ${{ needs.check-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build the source distribution
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir release/dist
+      - name: Build Linux wheels from the same source archive
+        run: |
+          docker run --rm -i -v "$PWD/release/dist:/dist" \
+            quay.io/pypa/manylinux_2_28_x86_64 bash -eu <<'BUILD'
+          for abi in cp312 cp313 cp314; do
+            export PATH="/opt/python/${abi}-${abi}/bin:$PATH"
+            python -m pip wheel --no-deps --no-cache-dir --wheel-dir "/tmp/$abi" \
+              -Ccmake.define.PARALIX_OPENMP=ON /dist/*.tar.gz
+            auditwheel repair --plat manylinux_2_28_x86_64 -w /dist /tmp/"$abi"/*.whl
+          done
+          BUILD
+      - name: Check package identities and freeze the release manifest
+        shell: python
+        run: |
+          import hashlib, os, tarfile, zipfile
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          project, version = os.environ["PROJECT"], os.environ["VERSION"]
+          dist = Path("release/dist")
+          source = dist / f"{project}-{version}.tar.gz"
+          files = sorted(dist.iterdir())
+          wheels = sorted(dist.glob("*.whl"))
+          if len(files) != 4 or len(wheels) != 3 or not source.is_file():
+              raise SystemExit(f"Unexpected distributions: {files}")
+
+          def check_metadata(data):
+              metadata = BytesParser().parsebytes(data)
+              if (metadata["Name"], metadata["Version"]) != (project, version):
+                  raise SystemExit("Distribution metadata differs from the release tag")
+
+          with tarfile.open(source) as archive:
+              check_metadata(archive.extractfile(f"{project}-{version}/PKG-INFO").read())
+          for abi, wheel in zip(("cp312", "cp313", "cp314"), wheels):
+              if not wheel.name.startswith(f"{project}-{version}-{abi}-{abi}-manylinux"):
+                  raise SystemExit(f"Unexpected wheel: {wheel}")
+              with zipfile.ZipFile(wheel) as archive:
+                  check_metadata(archive.read(f"{project}-{version}.dist-info/METADATA"))
+                  for path in ("__init__.py", "include/paralix/paralix.hpp", "cmake/ParalixConfig.cmake",
+                               "cmake/ParalixTargets.cmake", "cmake/ParalixConfigVersion.cmake"):
+                      archive.getinfo(f"{project}/{path}")
+                  if not any(p.startswith("paralix/_paralix.") and p.endswith(".so") for p in archive.namelist()):
+                      raise SystemExit(f"Missing native extension in {wheel}")
+          with open("release/manifest.tsv", "w") as manifest:
+              for path in files:
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  print(path.name, path.stat().st_size, digest, sep="\t", file=manifest)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ env.VERSION }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [check-release, build-distributions]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/paralix/${{ needs.check-release.outputs.version }}/
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ needs.check-release.outputs.version }}
+          path: release
+      - name: Select only missing files with matching release metadata
+        id: select
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+        shell: python
+        run: |
+          import hashlib, json, os, shutil
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          expected = {}
+          for line in Path("release/manifest.tsv").read_text().splitlines():
+              name, size, digest = line.split("\t")
+              expected[name] = (int(size), digest)
+          files = {p.name: p for p in Path("release/dist").iterdir()}
+          if not expected or expected != {n: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+                                          for n, p in files.items()}:
+              raise SystemExit("Downloaded distributions differ from the manifest")
+          try:
+              with urlopen(f"https://pypi.org/pypi/paralix/{os.environ['VERSION']}/json", timeout=20) as response:
+                  if response.status != 200:
+                      raise SystemExit(f"Unexpected HTTP status {response.status}")
+                  remote = {f["filename"]: (f["size"], f["digests"]["sha256"]) for f in json.load(response)["urls"]}
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              remote = {}
+          if not remote.items() <= expected.items():
+              raise SystemExit("Existing PyPI files conflict with the manifest")
+          missing = expected.keys() - remote.keys()
+          Path("upload").mkdir()
+          for name in missing:
+              shutil.copyfile(files[name], Path("upload") / name)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"count={len(missing)}", file=output)
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.select.outputs.count != '0'
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: upload/
+          attestations: false
+
+  verify:
+    needs: [check-release, build-distributions, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ needs.check-release.outputs.version }}
+          path: release
+      - name: Compare all PyPI file names, sizes and SHA256 digests
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+        shell: python
+        run: |
+          import json, os, time
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.request import urlopen
+
+          expected = {}
+          for line in Path("release/manifest.tsv").read_text().splitlines():
+              name, size, digest = line.split("\t")
+              expected[name] = (int(size), digest)
+          url = f"https://pypi.org/pypi/paralix/{os.environ['VERSION']}/json"
+          for delay in (0, 2, 4, 8, 16, 30, 30):
+              time.sleep(delay)
+              try:
+                  with urlopen(url, timeout=20) as response:
+                      actual = {f["filename"]: (f["size"], f["digests"]["sha256"]) for f in json.load(response)["urls"]}
+              except HTTPError as error:
+                  if error.code != 404:
+                      raise
+                  continue
+              except (URLError, TimeoutError):
+                  continue
+              if actual == expected:
+                  print(f"Verified {len(actual)} distributions")
+                  break
+              if not actual.items() <= expected.items():
+                  raise SystemExit("Unexpected PyPI file or digest")
+          else:
+              raise SystemExit("PyPI did not return the complete release in time")
