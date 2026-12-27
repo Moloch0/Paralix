@@ -1,0 +1,30 @@
+[build-system]
+requires = ["scikit-build-core>=1.1", "setuptools-scm>=9.2", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "paralix"
+dynamic = ["version"]
+description = "Single-node C++ and Python execution with dynamic inputs and reusable teams"
+readme = "README.md"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+
+[[tool.dynamic-metadata]]
+provider = { path = "tools", module = "paralix_version" }
+version_scheme = "calver-by-date"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/scikit/{state}/{wheel_tag}/{build_type}"
+editable.mode = "redirect"
+editable.rebuild = false
+editable.rebuild-dir = "build/scikit-install/{wheel_tag}/{build_type}"
+editable.verbose = false
+wheel.packages = ["python/paralix"]
+sdist.inclusion-mode = "explicit"
+sdist.include = [
+    "pyproject.toml", "CMakeLists.txt", "LICENSE", "NOTICE", "README.md",
+    "cmake/**", "include/**", "src/**", "python/paralix/**", "tools/paralix_version.py",
+]
+sdist.exclude = ["**/__pycache__/**", "**/*.py[cod]", "**/*.so", "**/*.pyd"]
